@@ -1,0 +1,5 @@
+<view class="page">
+  <text class="title" id="detail-title">详情：{{name}}</text>
+  <text class="hint">这是第二页</text>
+  <button id="back" bindtap="onBack">返回</button>
+</view>

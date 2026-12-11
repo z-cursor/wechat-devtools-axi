@@ -1,0 +1,14 @@
+<view class="page">
+  <text class="title" id="title">微信 AXI 测试</text>
+  <view class="row">
+    <input id="q" class="input" placeholder="搜索商品" value="{{query}}" bindinput="onInput" />
+    <button id="search" class="btn" bindtap="onSearch">搜索</button>
+  </view>
+  <view class="list">
+    <view wx:for="{{items}}" wx:key="name" class="item" data-name="{{item.name}}" bindtap="onOpen">
+      <text class="name">{{item.name}}</text>
+      <text class="price">{{item.price}}</text>
+    </view>
+  </view>
+  <text class="status" id="status">{{status}}</text>
+</view>

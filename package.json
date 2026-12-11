@@ -1,0 +1,32 @@
+{
+  "name": "wechat-devtools-axi",
+  "version": "0.0.1",
+  "description": "AXI for WeChat Mini Program DevTools",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "wx-axi": "dist/bin/wx-axi.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx bin/wx-axi.ts",
+    "build:skill": "tsx scripts/build-skill.ts",
+    "fixture:serve": "node scripts/fixture-server.mjs",
+    "pretest": "npm run build",
+    "test": "node --test test/*.test.mjs",
+    "prepublishOnly": "npm run build && npm run build:skill"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "miniprogram-automator": "^0.13.0",
+    "ws": "^8.23.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.18.2",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}

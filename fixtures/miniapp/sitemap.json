@@ -1,0 +1,9 @@
+{
+  "desc": "wx-axi fixture sitemap",
+  "rules": [
+    {
+      "action": "allow",
+      "page": "*"
+    }
+  ]
+}
