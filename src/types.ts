@@ -53,6 +53,8 @@ export interface OpenResult {
   compileMs: number
   reused: boolean
   cdp?: CdpStatus
+  /** Set when a wedged DevTools page channel forced a restart-and-retry. */
+  recovered?: string
 }
 
 export interface SessionStatus {

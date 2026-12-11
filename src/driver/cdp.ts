@@ -381,42 +381,52 @@ export class CdpCapture {
   }
 
   private async quitIde(): Promise<void> {
-    const cli = this.options.cliPath
-    if (cli) {
+    await quitDevTools(this.options.cliPath)
+  }
+}
+
+/**
+ * Quit WeChat DevTools and wait for its service port to close.
+ *
+ * `quit` is asynchronous, so a relaunch issued too early is swallowed by the
+ * IDE's single-instance lock; the port wait (and the Windows taskkill fallback
+ * when it never closes) is what makes a restart reliable.
+ */
+export async function quitDevTools(cliPath: string | undefined): Promise<void> {
+  if (cliPath) {
+    try {
+      spawnSync('cmd.exe', ['/c', cliPath, 'quit'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 15_000,
+      })
+    } catch {
+      // Fall through to the process-level close below.
+    }
+  }
+
+  const root = findUserDataRoot()
+  const idePort = root ? readPortFile(path.join(root, 'Default', '.ide')) : null
+  if (!idePort) return
+
+  // `quit` is asynchronous. Wait for the service port to close before
+  // launching the replacement, or the single-instance lock will swallow it.
+  if (await waitForPortClosed(idePort, 6_000)) return
+
+  if (process.platform === 'win32') {
+    const pid = pidListeningOn(idePort)
+    if (pid) {
       try {
-        spawnSync('cmd.exe', ['/c', cli, 'quit'], {
+        spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
           stdio: 'ignore',
           windowsHide: true,
-          timeout: 15_000,
+          timeout: 10_000,
         })
       } catch {
-        // Fall through to the process-level close below.
+        // The relaunch reports if the port stays closed.
       }
     }
-
-    const root = findUserDataRoot()
-    const idePort = root ? readPortFile(path.join(root, 'Default', '.ide')) : null
-    if (!idePort) return
-
-    // `quit` is asynchronous. Wait for the service port to close before
-    // launching the replacement, or the single-instance lock will swallow it.
-    if (await waitForPortClosed(idePort, 6_000)) return
-
-    if (process.platform === 'win32') {
-      const pid = pidListeningOn(idePort)
-      if (pid) {
-        try {
-          spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
-            stdio: 'ignore',
-            windowsHide: true,
-            timeout: 10_000,
-          })
-        } catch {
-          // The relaunch reports if the port stays closed.
-        }
-      }
-      await waitForPortClosed(idePort, 6_000)
-    }
+    await waitForPortClosed(idePort, 6_000)
   }
 }
 

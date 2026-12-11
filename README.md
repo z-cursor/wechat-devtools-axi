@@ -110,6 +110,17 @@ Snapshot notes:
 
 Attach to an already-running automator session with `wx-axi attach --port 9420` or `WX_AXI_WS=ws://127.0.0.1:9420`.
 
+## Page-channel robustness
+
+WeChat DevTools serves `App.*` and `Page.*` over one automation socket, but a `Page.*` request issued before the app leaves its splash/launch page can wedge the IDE's page channel for the rest of the IDE session: `App.*` keeps answering while every `Page.*` call returns `timeout waiting for automator response`. `wx-axi` treats that as a recoverable state:
+
+- `open` and `attach` wait on the App channel until the active route has been stable for ~750ms and no longer matches the splash pattern before the first snapshot. The default pattern is `(?:^|\/)(?:launch|splash|welcome|startup|loading)(?:[./]|$)`. Override it with `WX_AXI_SPLASH_PATTERN` (JavaScript regex source) and cap the wait with `WX_AXI_SPLASH_WAIT_MS` (default 20000).
+- Selector and element calls are bounded by `WX_AXI_QUERY_TIMEOUT_MS` (default 8000). A timeout surfaces as `PAGE_UNRESPONSIVE` instead of sweeping every fallback selector for minutes.
+- Read commands (`snapshot`, `assert`, `shot`, `compile`) recover from `PAGE_UNRESPONSIVE` by quitting and relaunching DevTools, reopening the project, and retrying once. `tap`, `fill`, and `back` recover the session too but report `ACTION_LOST` instead of replaying the action, because it may already have landed on the page the restart discarded.
+- A successful `open` that needed the restart carries a `note:` line. Set `WX_AXI_NO_AUTO_RESTART=1` to disable automatic restarts entirely.
+- Discovery also recognises `subPackages`/`subpackages` routes from `app.json`, so an IDE parked on a sub-package page is adopted instead of triggering a second IDE launch.
+- After a tap, the returned snapshot follows a late navigation (`settleSnapshot`), so the refs belong to the page the action landed on.
+
 ## CDP capture
 
 `src/driver/cdp.ts` attaches to the DevTools Electron targets and turns on `Network`, `Runtime` and `Log`. It runs by default for real sessions and is the only source of **response bodies** and **renderer exceptions** — the app-layer `wx.request` wrapper records status and timing but cannot read the response body.

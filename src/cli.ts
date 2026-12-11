@@ -173,6 +173,12 @@ function fail(error: unknown): void {
   const lines = [`error: {code: ${q(failure.code)}, message: ${q(failure.message)}}`]
   if (failure.code === 'STALE_REF') lines.push(...help(['Run `wx-axi snapshot` to refresh refs']))
   if (failure.code === 'NO_SESSION') lines.push(...help(['Run `wx-axi open <project>` first']))
+  if (failure.code === 'PAGE_UNRESPONSIVE') {
+    lines.push(...help(['Reopen WeChat DevTools and the project, then rerun the command']))
+  }
+  if (failure.code === 'ACTION_LOST') {
+    lines.push(...help(['Run `wx-axi snapshot` to refresh refs, then retry the action']))
+  }
   if (failure.code === 'DEVTOOLS_NOT_FOUND') {
     lines.push(
       ...help([
@@ -337,6 +343,7 @@ async function cmdOpen(
     `compile: ok (${result.compileMs}ms)${result.reused ? ' reused' : ''}`,
     cdpLine(result.cdp),
     ...cdpNote(result.cdp),
+    ...(result.recovered ? [`note: ${q(result.recovered)}`] : []),
     ...snapshotBlock(result.snapshot, false),
     ...help(suggest(result.snapshot, 'open')),
   ])

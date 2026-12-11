@@ -16,7 +16,7 @@ import type {
   SessionStatus,
   Snapshot,
 } from '../types.js'
-import { CdpCapture } from './cdp.js'
+import { CdpCapture, quitDevTools } from './cdp.js'
 import type {
   ActionResult,
   AssertResult,
@@ -100,6 +100,8 @@ export interface AutomatorOptions {
   cdpPort?: number
   cdpRestart?: boolean
   exePath?: string
+  /** Test hook: replaces the real quit-and-relaunch of WeChat DevTools. */
+  restartIde?: () => Promise<void>
 }
 
 declare const wx: any
@@ -180,6 +182,15 @@ const SKIP_TAGS = new Set([
 
 const MAX_NODES = 300
 const MAX_ELEMENTS = 400
+// The IDE itself gives up on a page command after ~10s; staying under that
+// bound lets a dead page channel fail with our own, actionable error.
+const DEFAULT_QUERY_TIMEOUT_MS = 8_000
+// A fresh launch shows a splash page first. The simulator answers `Page.*`
+// only after the app has left it; a query sent during that hand-over wedges
+// the IDE page channel for the rest of the IDE session.
+const PAGE_SETTLE_POLLS = 3
+const PAGE_SETTLE_MAX_POLLS = 80
+const DEFAULT_SPLASH_PATTERN = /(?:^|\/)(?:launch|splash|welcome|startup|loading)(?:[./]|$)/i
 const MAX_CONSOLE = 500
 const MAX_NETWORK = 400
 const MAX_BODY = 8192
@@ -214,6 +225,10 @@ export class AutomatorDriver implements Driver {
   private cdp: CdpCapture | null = null
   private cdpStatus: CdpStatus | null = null
   private titleCache = new Map<string, string>()
+  /** Guards the single automatic IDE restart that a command may perform. */
+  private recovering = false
+  /** Options of the last successful `open`, replayed when recovering. */
+  private lastOpenOptions: OpenOptions = {}
 
   constructor(automator: AutomatorLike, options: AutomatorOptions = {}) {
     this.automator = automator
@@ -230,6 +245,35 @@ export class AutomatorDriver implements Driver {
       throw new AxiError('PROJECT_NOT_FOUND', `project path does not exist: ${projectPath}`)
     }
 
+    try {
+      return await this.openProject(projectPath, options)
+    } catch (error) {
+      // A page channel that stopped answering survives `open`'s own reconnect:
+      // only a fresh IDE process restores it. Restart once, then let a second
+      // failure surface instead of looping.
+      if (!isPageUnresponsive(error) || !this.canRestartIde()) throw error
+      try {
+        const result = await this.recoverSession(projectPath)
+        return {
+          ...result,
+          recovered:
+            'WeChat DevTools page channel stopped answering; restarted DevTools and reopened the project',
+        }
+      } catch (retryError) {
+        if (isPageUnresponsive(retryError)) {
+          throw new AxiError(
+            'PAGE_UNRESPONSIVE',
+            'WeChat DevTools page channel still does not answer after an automatic restart. ' +
+              'Check the IDE window (project selected, simulator running), then run `wx-axi open` again.',
+          )
+        }
+        throw retryError
+      }
+    }
+  }
+
+  private async openProject(projectPath: string, options: OpenOptions): Promise<OpenResult> {
+    this.lastOpenOptions = { ...options }
     if (this.mini && this.project === projectPath) {
       const cdpWanted = options.cdp ?? this.options.cdp ?? !this.options.skipCliCheck
       const mustReopen =
@@ -243,7 +287,7 @@ export class AutomatorDriver implements Driver {
       } else {
         if (!cdpWanted) await this.stopCdp()
         try {
-          const snapshot = await this.snapshot()
+          const snapshot = await this.captureSnapshot()
           return {
             project: projectPath,
             page: snapshot.page,
@@ -320,10 +364,12 @@ export class AutomatorDriver implements Driver {
 
       const page = await this.requirePage()
       this.lastPage = this.pageInfo(page)
+      const settled = await this.waitForPageSettled()
+      this.lastPage = this.pageInfo(settled)
       // The simulator and app-service targets only appear once the project
       // has compiled, which is after `startCdp` ran.
       await this.cdp?.refresh()
-      const snapshot = await this.snapshot()
+      const snapshot = await this.captureSnapshot()
 
       return {
         project: projectPath,
@@ -376,6 +422,8 @@ export class AutomatorDriver implements Driver {
 
     const page = await this.requirePage()
     this.lastPage = this.pageInfo(page)
+    const settled = await this.waitForPageSettled()
+    this.lastPage = this.pageInfo(settled)
     const snapshot = await this.snapshot()
     return {
       project: this.project ?? '(attached)',
@@ -388,6 +436,10 @@ export class AutomatorDriver implements Driver {
   }
 
   async compile(): Promise<CompileResult> {
+    return this.withRecovery(() => this.runCompile())
+  }
+
+  private async runCompile(): Promise<CompileResult> {
     const mini = this.requireMini()
     const page = await this.requirePage()
     const started = this.now()
@@ -415,7 +467,7 @@ export class AutomatorDriver implements Driver {
 
     await this.sleep(600)
     this.compiles += 1
-    const snapshot = await this.snapshot()
+    const snapshot = await this.captureSnapshot()
     return { ok: true, ms: Math.max(0, this.now() - started), page: snapshot.page, note }
   }
 
@@ -437,6 +489,109 @@ export class AutomatorDriver implements Driver {
     } catch {
       // Already gone.
     }
+  }
+
+  private canRestartIde(): boolean {
+    if (isTruthyEnv('WX_AXI_NO_AUTO_RESTART')) return false
+    return Boolean(this.options.restartIde) || !this.options.skipCliCheck
+  }
+
+  private canAutoRecover(): boolean {
+    return (
+      !this.recovering &&
+      this.canRestartIde() &&
+      Boolean(this.project) &&
+      this.project !== '(attached)'
+    )
+  }
+
+  /**
+   * Restart WeChat DevTools and reopen the project in this same bridge.
+   *
+   * A wedged page channel is IDE-process state: the automation socket and the
+   * app-service channel keep working, so only a fresh IDE restores `Page.*`.
+   * `recovering` makes the whole recovery single-shot, including the snapshot
+   * that `openProject` takes on its way back.
+   */
+  private async recoverSession(projectPath: string | null = this.project): Promise<OpenResult> {
+    if (!projectPath || projectPath === '(attached)') {
+      throw new AxiError(
+        'PAGE_UNRESPONSIVE',
+        'the DevTools page channel died and this session has no project to reopen; ' +
+          'run `wx-axi open <project>` again',
+      )
+    }
+
+    this.recovering = true
+    try {
+      await this.disconnect()
+      await this.restartDevTools()
+      return await this.openProject(projectPath, this.lastOpenOptions)
+    } finally {
+      this.recovering = false
+    }
+  }
+
+  /** Recover a dead page channel, then retry a read-only command once. */
+  private async withRecovery<T>(run: () => Promise<T>): Promise<T> {
+    try {
+      return await run()
+    } catch (error) {
+      if (!isPageUnresponsive(error) || !this.canAutoRecover()) throw error
+      await this.recoverSession()
+      return await run()
+    }
+  }
+
+  /**
+   * Recover a dead page channel during an action without replaying the action.
+   *
+   * The tap/input may already have landed on the page that the restart throws
+   * away, so replaying it could double-apply the action; the caller gets a
+   * refreshed session plus an explicit "did not apply" error instead.
+   */
+  private async withActionRecovery<T>(action: string, run: () => Promise<T>): Promise<T> {
+    try {
+      return await run()
+    } catch (error) {
+      if (!isPageUnresponsive(error) || !this.canAutoRecover()) throw error
+      await this.recoverSession()
+      throw new AxiError(
+        'ACTION_LOST',
+        `the IDE page channel died during "${action}"; DevTools was restarted and the project reopened, ` +
+          'so that action did not apply to the restored page. Run `wx-axi snapshot` and retry.',
+      )
+    }
+  }
+
+  /** Bound one automator call; a timeout means the page channel is dead. */
+  private bounded<T>(promise: Promise<T>, label: string): Promise<T> {
+    return withTimeout(promise, queryTimeoutMs(), label).catch((error) => {
+      if (error instanceof AxiError && error.code === 'TIMEOUT') {
+        throw new AxiError(
+          'PAGE_UNRESPONSIVE',
+          'WeChat DevTools accepted the automation connection but its page channel stopped answering ' +
+            `(${error.message}). Quit WeChat DevTools, reopen the project, then retry: ` +
+            'snapshot, tap, and fill cannot run while that channel is dead.',
+        )
+      }
+      throw error
+    })
+  }
+
+  private async restartDevTools(): Promise<void> {
+    if (this.options.restartIde) {
+      await this.options.restartIde()
+      return
+    }
+
+    let cliPath: string | undefined
+    try {
+      cliPath = this.resolveCliPath()
+    } catch {
+      cliPath = undefined
+    }
+    await quitDevTools(cliPath)
   }
 
   /* ------------------------------ cdp ------------------------------- */
@@ -496,6 +651,10 @@ export class AutomatorDriver implements Driver {
   /* ---------------------------- snapshot ---------------------------- */
 
   async snapshot(): Promise<Snapshot> {
+    return this.withRecovery(() => this.captureSnapshot())
+  }
+
+  private async captureSnapshot(): Promise<Snapshot> {
     const page = await this.requirePage()
     this.gen += 1
     this.refs.clear()
@@ -513,6 +672,25 @@ export class AutomatorDriver implements Driver {
     return { page: info, nodes, gen: this.gen }
   }
 
+  /**
+   * Snapshot the page an action landed on.
+   *
+   * Navigation after a tap can finish after the action's own settle window, so
+   * re-check the active route and re-capture when the page moved. Without this,
+   * `tap` returns refs for the page it just left and the next command hits
+   * STALE_REF.
+   */
+  private async settleSnapshot(): Promise<Snapshot> {
+    let snapshot = await this.captureSnapshot()
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const page = await this.requirePage().catch(() => null)
+      if (!page || page.path === snapshot.page.path) return snapshot
+      await this.waitForPageSettled()
+      snapshot = await this.captureSnapshot()
+    }
+    return snapshot
+  }
+
   async tap(ref: string): Promise<ActionResult> {
     const id = checkRef(ref, this.gen)
     const display = displayRef(ref)
@@ -524,20 +702,23 @@ export class AutomatorDriver implements Driver {
       )
     }
 
-    const page = await this.requirePage()
-    const before = page.path
-    try {
-      await element.tap()
-    } catch (error) {
-      throw new AxiError(
-        'STALE_REF',
-        `ref ${display} could not be tapped (${messageOf(error)}); run \`wx-axi snapshot\` to refresh refs`,
-      )
-    }
+    return this.withActionRecovery(`tap ${display}`, async () => {
+      const page = await this.requirePage()
+      const before = page.path
+      try {
+        await this.bounded(element.tap(), `tap ${display}`)
+      } catch (error) {
+        if (isPageUnresponsive(error)) throw error
+        throw new AxiError(
+          'STALE_REF',
+          `ref ${display} could not be tapped (${messageOf(error)}); run \`wx-axi snapshot\` to refresh refs`,
+        )
+      }
 
-    await this.settle(before)
-    const snapshot = await this.snapshot()
-    return { action: `tap ${display}`, page: snapshot.page, snapshot }
+      await this.settle(before)
+      const snapshot = await this.settleSnapshot()
+      return { action: `tap ${display}`, page: snapshot.page, snapshot }
+    })
   }
 
   async fill(ref: string, text: string, submit = false): Promise<ActionResult> {
@@ -551,52 +732,57 @@ export class AutomatorDriver implements Driver {
       )
     }
 
-    const input = await this.resolveInput(element)
-    if (!input) {
-      throw new AxiError(
-        'NOT_INPUT',
-        `ref ${display} (${element.tagName}) is not an input; run \`wx-axi snapshot\` and pick a textbox`,
-      )
-    }
-
-    try {
-      await input.input!(text)
-    } catch (error) {
-      throw new AxiError('FILL_FAILED', `could not fill ${display}: ${messageOf(error)}`)
-    }
-    await this.sleep(150)
-
-    let note: string | undefined
-    if (submit) {
-      const page = await this.requirePage()
-      const scanned = await this.scan(page)
-      const target = scanned.find(
-        ({ node }) => node.role === 'button' && SUBMIT_PATTERN.test(node.label),
-      )
-      if (target) {
-        await target.element.tap()
-        await this.settle(page.path)
-        note = `submitted via "${target.node.label}"`
-      } else {
-        note = 'no submit button found; filled only'
+    return this.withActionRecovery(`fill ${display}`, async () => {
+      const input = await this.resolveInput(element)
+      if (!input) {
+        throw new AxiError(
+          'NOT_INPUT',
+          `ref ${display} (${element.tagName}) is not an input; run \`wx-axi snapshot\` and pick a textbox`,
+        )
       }
-    }
 
-    const snapshot = await this.snapshot()
-    return {
-      action: `fill ${display}${submit ? ' --submit' : ''}`,
-      page: snapshot.page,
-      snapshot,
-      note,
-    }
+      try {
+        await this.bounded(input.input!(text), `fill ${display}`)
+      } catch (error) {
+        if (isPageUnresponsive(error)) throw error
+        throw new AxiError('FILL_FAILED', `could not fill ${display}: ${messageOf(error)}`)
+      }
+      await this.sleep(150)
+
+      let note: string | undefined
+      if (submit) {
+        const page = await this.requirePage()
+        const scanned = await this.scan(page)
+        const target = scanned.find(
+          ({ node }) => node.role === 'button' && SUBMIT_PATTERN.test(node.label),
+        )
+        if (target) {
+          await this.bounded(target.element.tap(), `submit via "${target.node.label}"`)
+          await this.settle(page.path)
+          note = `submitted via "${target.node.label}"`
+        } else {
+          note = 'no submit button found; filled only'
+        }
+      }
+
+      const snapshot = await this.settleSnapshot()
+      return {
+        action: `fill ${display}${submit ? ' --submit' : ''}`,
+        page: snapshot.page,
+        snapshot,
+        note,
+      }
+    })
   }
 
   async back(): Promise<ActionResult> {
-    const mini = this.requireMini()
-    await mini.navigateBack()
-    await this.sleep(400)
-    const snapshot = await this.snapshot()
-    return { action: 'back', page: snapshot.page, snapshot }
+    return this.withActionRecovery('back', async () => {
+      const mini = this.requireMini()
+      await mini.navigateBack()
+      await this.sleep(400)
+      const snapshot = await this.settleSnapshot()
+      return { action: 'back', page: snapshot.page, snapshot }
+    })
   }
 
   async pages(): Promise<Array<PageInfo & { active: boolean }>> {
@@ -609,6 +795,10 @@ export class AutomatorDriver implements Driver {
   }
 
   async assertText(text: string): Promise<AssertResult> {
+    return this.withRecovery(() => this.runAssert(text))
+  }
+
+  private async runAssert(text: string): Promise<AssertResult> {
     const page = await this.requirePage()
     const scanned = await this.scan(page)
     const needle = text.toLowerCase()
@@ -688,6 +878,10 @@ export class AutomatorDriver implements Driver {
   }
 
   async shot(filePath?: string): Promise<ShotResult> {
+    return this.withRecovery(() => this.runShot(filePath))
+  }
+
+  private async runShot(filePath?: string): Promise<ShotResult> {
     const mini = this.requireMini()
     const home =
       process.env.WX_AXI_HOME ??
@@ -696,7 +890,7 @@ export class AutomatorDriver implements Driver {
     const target = filePath ?? path.join(home, 'shots', `shot-${Date.now()}.png`)
 
     fs.mkdirSync(path.dirname(target), { recursive: true })
-    await mini.screenshot({ path: target })
+    await this.bounded(mini.screenshot({ path: target }), 'screenshot')
     const bytes = fs.statSync(target).size
     return { path: target, bytes }
   }
@@ -739,6 +933,36 @@ export class AutomatorDriver implements Driver {
     return page
   }
 
+  /**
+   * Wait until the simulator is on a settled, non-splash page.
+   *
+   * `Page.*` calls issued while the app still shows its launch page wedge the
+   * DevTools page channel for the whole IDE session, so this wait runs on the
+   * App channel only (`currentPage`), which is safe at any point.
+   */
+  private async waitForPageSettled(): Promise<PageLike> {
+    const splash = splashPattern()
+    let page = await this.requirePage()
+    let lastPath = page.path
+    let stablePolls = 0
+
+    for (let poll = 0; poll < splashWaitPolls(); poll += 1) {
+      await this.sleep(250)
+      const next = await this.requirePage().catch(() => null)
+      if (!next) continue
+      page = next
+      if (next.path === lastPath) {
+        stablePolls += 1
+      } else {
+        lastPath = next.path
+        stablePolls = 0
+      }
+      if (stablePolls >= PAGE_SETTLE_POLLS && !splash.test(next.path)) return next
+    }
+
+    return page
+  }
+
   private async settle(beforePath: string): Promise<void> {
     const mini = this.requireMini()
     const deadline = this.now() + 1_500
@@ -757,9 +981,13 @@ export class AutomatorDriver implements Driver {
     if (typeof element.input === 'function') return element
     for (const selector of ['input, textarea', 'input', 'textarea']) {
       try {
-        const child = await element.$(selector)
+        const child = await this.bounded(
+          element.$(selector),
+          `element.$(${JSON.stringify(selector)})`,
+        )
         if (child && typeof child.input === 'function') return child
-      } catch {
+      } catch (error) {
+        if (isPageUnresponsive(error)) throw error
         // Not a component with an input child.
       }
     }
@@ -770,31 +998,43 @@ export class AutomatorDriver implements Driver {
     // `*` is the only selector that yields document order for the whole tree.
     // Some IDE builds reject it; fall back to a tag sweep.
     for (const selector of ['*', TAGS.join(', ')]) {
-      try {
-        const elements = await page.$$(selector)
-        if (elements.length > 0) {
-          return dedupeElements(elements).slice(0, MAX_ELEMENTS)
-        }
-      } catch {
-        // Try the next strategy.
+      const elements = await this.query(page, selector)
+      if (elements && elements.length > 0) {
+        return dedupeElements(elements).slice(0, MAX_ELEMENTS)
       }
     }
 
     const merged: ElementLike[] = []
     const seen = new Set<ElementLike>()
     for (const tag of TAGS) {
-      try {
-        for (const element of await page.$$(tag)) {
-          if (!seen.has(element)) {
-            seen.add(element)
-            merged.push(element)
-          }
+      const elements = await this.query(page, tag)
+      if (!elements) continue
+      for (const element of elements) {
+        if (!seen.has(element)) {
+          seen.add(element)
+          merged.push(element)
         }
-      } catch {
-        // Tag absent on this build.
       }
     }
     return merged.slice(0, MAX_ELEMENTS)
+  }
+
+  /**
+   * One bounded selector query.
+   *
+   * A wedged DevTools page channel never answers `Page.*`; the IDE only emits
+   * `timeout waiting for automator response` after ~10s. Racing every fallback
+   * selector against that turned a dead channel into minutes of apparent hang,
+   * so a query timeout is surfaced as a dead channel instead of being retried
+   * selector by selector.
+   */
+  private async query(page: PageLike, selector: string): Promise<ElementLike[] | null> {
+    try {
+      return await this.bounded(page.$$(selector), `page.$$(${JSON.stringify(selector)})`)
+    } catch (error) {
+      if (isPageUnresponsive(error)) throw error
+      return null
+    }
   }
 
   private async scan(page: PageLike): Promise<Scanned[]> {
@@ -1358,9 +1598,38 @@ function projectPages(projectPath: string): Set<string> {
   try {
     const appJson = JSON.parse(
       fs.readFileSync(path.join(projectPath, 'app.json'), 'utf8'),
-    ) as { pages?: unknown }
-    const pages = Array.isArray(appJson.pages) ? appJson.pages : []
-    return new Set(pages.map((page) => String(page).replace(/^\/+/, '')))
+    ) as {
+      pages?: unknown
+      subPackages?: unknown
+      subpackages?: unknown
+    }
+    const pages = new Set<string>()
+    const add = (page: unknown): void => {
+      pages.add(String(page).replace(/^\/+/, ''))
+    }
+
+    if (Array.isArray(appJson.pages)) appJson.pages.forEach(add)
+
+    // Sub-package pages are not in `pages`; the IDE can be parked on one
+    // (for example after the agent taps into it), and discovery must still
+    // recognise that automation endpoint as this project.
+    const subPackages = Array.isArray(appJson.subPackages)
+      ? appJson.subPackages
+      : Array.isArray(appJson.subpackages)
+        ? appJson.subpackages
+        : []
+    for (const subPackage of subPackages) {
+      const root =
+        typeof (subPackage as { root?: unknown })?.root === 'string'
+          ? String((subPackage as { root: string }).root).replace(/^\/+|\/+$/g, '')
+          : ''
+      const subPages = Array.isArray((subPackage as { pages?: unknown }).pages)
+        ? ((subPackage as { pages: unknown[] }).pages)
+        : []
+      for (const page of subPages) add(root ? `${root}/${String(page)}` : page)
+    }
+
+    return pages
   } catch {
     return new Set()
   }
@@ -1464,6 +1733,36 @@ async function mapLimit<T, R>(
 
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
   return results
+}
+
+function isPageUnresponsive(error: unknown): boolean {
+  return error instanceof AxiError && error.code === 'PAGE_UNRESPONSIVE'
+}
+
+function isTruthyEnv(name: string): boolean {
+  const value = process.env[name]?.toLowerCase()
+  return Boolean(value) && value !== '0' && value !== 'false'
+}
+
+function splashPattern(): RegExp {
+  const raw = process.env.WX_AXI_SPLASH_PATTERN
+  if (!raw) return DEFAULT_SPLASH_PATTERN
+  try {
+    return new RegExp(raw, 'i')
+  } catch {
+    return DEFAULT_SPLASH_PATTERN
+  }
+}
+
+function splashWaitPolls(): number {
+  const configured = Number(process.env.WX_AXI_SPLASH_WAIT_MS)
+  if (!Number.isFinite(configured) || configured <= 0) return PAGE_SETTLE_MAX_POLLS
+  return Math.max(PAGE_SETTLE_POLLS, Math.ceil(configured / 250))
+}
+
+function queryTimeoutMs(): number {
+  const configured = Number(process.env.WX_AXI_QUERY_TIMEOUT_MS)
+  return Number.isFinite(configured) && configured >= 1 ? configured : DEFAULT_QUERY_TIMEOUT_MS
 }
 
 function freePort(): Promise<number> {
