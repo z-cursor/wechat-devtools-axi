@@ -197,6 +197,11 @@ test('automator driver: refs, fill, tap, console, network, compile', async () =>
       (error) => error.code === 'STALE_REF',
     )
 
+    await assert.rejects(
+      () => driver.back(),
+      (error) => error.code === 'NO_HISTORY',
+    )
+
     const assertion = await driver.assertText('加入购物车')
     assert.equal(assertion.ok, true)
     assert.equal(assertion.count, 1)

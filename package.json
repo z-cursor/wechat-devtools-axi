@@ -1,6 +1,6 @@
 {
   "name": "wechat-devtools-axi",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "AXI for WeChat Mini Program DevTools",
   "type": "module",
   "private": true,

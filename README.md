@@ -79,6 +79,8 @@ The bridge exists for the same reason as in `chrome-devtools-axi`: an automator 
 - snapshots truncate at 16k chars unless `--full`
 - structured errors on stdout, exit `1`; unknown flags exit `2`
 - refs carry a generation: `@g1:r3`; a stale ref fails with `STALE_REF`
+- a page that exposes no WXML nodes (canvas/webview) prints the root plus a `note:` pointing at `shot` / `console` / `network`
+- error codes worth branching on: `PAGE_UNRESPONSIVE` (dead page channel, handled automatically where possible), `ACTION_LOST` (an action could not be confirmed after a restart), `NO_HISTORY` (`back` with a single-page stack), `BACK_FAILED` (the IDE rejected the navigation)
 
 ## Ref lifecycle
 
@@ -119,27 +121,21 @@ WeChat DevTools serves `App.*` and `Page.*` over one automation socket, but a `P
 - Read commands (`snapshot`, `assert`, `shot`, `compile`) recover from `PAGE_UNRESPONSIVE` by quitting and relaunching DevTools, reopening the project, and retrying once. `tap`, `fill`, and `back` recover the session too but report `ACTION_LOST` instead of replaying the action, because it may already have landed on the page the restart discarded.
 - A successful `open` that needed the restart carries a `note:` line. Set `WX_AXI_NO_AUTO_RESTART=1` to disable automatic restarts entirely.
 - Discovery also recognises `subPackages`/`subpackages` routes from `app.json`, so an IDE parked on a sub-package page is adopted instead of triggering a second IDE launch.
+- If `cli auto` reports the IDE already running but never opens an automation port, `open` quits DevTools and relaunches it once instead of failing with `LAUNCH_FAILED`.
 - After a tap, the returned snapshot follows a late navigation (`settleSnapshot`), so the refs belong to the page the action landed on.
 
-## CDP capture
+## Network capture
 
-`src/driver/cdp.ts` attaches to the DevTools Electron targets and turns on `Network`, `Runtime` and `Log`. It runs by default for real sessions and is the only source of **response bodies** and **renderer exceptions** — the app-layer `wx.request` wrapper records status and timing but cannot read the response body.
+Response bodies come from the automator CDP bridge, not from an Electron debugging port: `mini.CDP()` enables `App.CDPEnable`, streams `App.CDPEvent` frames and forwards `App.CDPCommand`, which exposes the page `Network` domain including `Network.getResponseBody`. Capture therefore needs no `--remote-debugging-port` and no IDE restart — current DevTools builds refuse a direct launch with that flag.
 
-What it attaches to: `__pageframe__` webviews, `appservice`, workers, and `Webview: pages/*` targets. The IDE's own renderer, the bundled devtools frontend and `devtools://` pages are skipped. Only `XHR` / `Fetch` / `Document` requests and non-asset HTTP URLs are captured; text-like bodies are read with `Network.getResponseBody` (8 KB cap). Console output from CDP is filtered to `warn` / `error` because the app service already forwards `log` / `info`.
-
-Flags and environment:
+What it records: `XHR` / `Fetch` / `Document` requests with method, URL, status, elapsed time and body (8 KB cap). Bodies are fetched per request and waited for by `network`, so a body usually lands on the first read. The app-layer `wx.request` wrapper independently records status and timing, which is what keeps `network` useful when capture is off.
 
 | Flag | Meaning |
 |---|---|
-| `--cdp-port <n>` | preferred debugging port (default `9222`, or `WX_AXI_CDP_PORT`) |
-| `--cdp-restart` | quit and relaunch DevTools so it opens the port |
-| `--no-cdp` | disable CDP capture for this session |
+| `--no-cdp` | disable automator CDP capture for this session |
+| `--cdp-port`, `--cdp-restart` | accepted for compatibility, no effect |
 
-Port selection: the preferred port is used when it speaks **DevTools** CDP. Port 9222 is usually Chrome's, so the scanner checks 9223…9241 first and takes a port whose `/json/version` reports an Electron/DevTools `User-Agent`; only if none does, it picks the first free port. This is why `open --cdp-port 9222` on a machine with Chrome running reports `cdp: :9223 (2 targets)` — correct, not a failure.
-
-DevTools opens the debugging port only at startup. If the IDE is already running without it, `open` reports `cdp: unavailable` with a note and `--cdp-restart` is required. The relaunch starts the IDE with the same plumbing `cli auto` needs (`--cli --remote-port <cli> --enable-service-port --ide-http-port <n> --remote-debugging-port <n> --user-data-dir <root>`); a bare `--remote-debugging-port` launch would leave the CLI unable to drive it.
-
-If the executable is not in a default location, set `WX_AXI_IDE` to `微信开发者工具.exe` (searched: `WX_AXI_IDE`, next to `cli.bat`, `D:\微信web开发者工具\`, the two `Program Files` installs, `%LOCALAPPDATA%\微信开发者工具\`).
+`open` prints `cdp: on (automator bridge)` when capture is live, `cdp: off` for `--no-cdp`, and `cdp: unavailable (automator bridge)` plus a `note:` when the installed automator build has no `CDP()` bridge.
 
 ## Skill
 
@@ -153,15 +149,16 @@ If the executable is not in a default location, set `WX_AXI_IDE` to `微信开�
 
 ## Verification status
 
-`npm test` covers the mock loop and the automator driver's refs, fill, tap, stale-ref, console, network, compile fallback and status paths with a fake automator (CDP is disabled there via `skipCliCheck`).
+`npm test` covers the mock loop plus the automator driver with fakes: refs/fill/tap/assert/back, console and network capture, compile fallback, splash settle, page-channel recovery (restart-once and `ACTION_LOST`), sub-package discovery, late-navigation snapshots, and automator-CDP bodies.
 
-The real path was exercised on Windows 11 against WeChat DevTools 2.02.2607171 (`D:\微信web开发者工具\微信开发者工具.exe`):
+The real path was exercised on Windows 11 against the installed WeChat DevTools (project `D:\fanxiaoyi\miniapp\dist\dev\mp-weixin`):
 
-- `open` → `cli auto` → compile → snapshot: works; `cdp: :9223 (2 targets)`.
-- `fill --submit` against the fixture's local HTTP server → `ok:200`; `network --grep api/search --body` returns the JSON body from CDP.
-- `attach --port <n>` and `open --cdp-port 9222 --cdp-restart` both re-attach CDP (falling back to 9223 when Chrome owns 9222).
-- `--no-cdp` leaves CDP off and `wx.request` capture still records status/timing.
-- The automation server can answer `Tool.getInfo` while the AppService is dead; `currentPage` / `pageStack` timeouts are the real liveness signal, which is what `open` waits on.
+- fresh `open` → `cli auto` → splash hand-over → compile → snapshot; reuse `open` ≈2s; an `open` that finds a stale IDE recycles DevTools automatically.
+- `network --grep operations/home --body` returns the JSON body with `cdp: on (automator bridge)`.
+- `tap` into a sub-package page returns that page's snapshot; `back` returns to the previous page; `back` with a single-page stack reports `NO_HISTORY`.
+- Canvas/rich pages print `note: no WXML elements on this page`, and `shot` still captures the simulator.
+- `--no-cdp` keeps `network` working from the app-layer wrapper (status/timing, no bodies).
+- A wedged page channel (forced by shrinking the query timeout) triggers exactly one IDE restart; actions report `ACTION_LOST` after the session recovers instead of replaying.
 
 ### Fixture appid caveat
 

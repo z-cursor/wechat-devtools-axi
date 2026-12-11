@@ -16,7 +16,8 @@ import type {
   SessionStatus,
   Snapshot,
 } from '../types.js'
-import { CdpCapture, quitDevTools } from './cdp.js'
+import { quitDevTools } from './cdp.js'
+import { AutomatorCdp, type AutomatorCdpLike } from './automator-cdp.js'
 import type {
   ActionResult,
   AssertResult,
@@ -66,6 +67,8 @@ export interface MiniProgramLike {
   on(event: string, listener: (...args: any[]) => void): unknown
   send(method: string, params?: unknown): Promise<any>
   disconnect(): Promise<void>
+  /** Automator CDP bridge (App.CDPEnable / App.CDPCommand); absent on old builds. */
+  CDP?(): AutomatorCdpLike
 }
 
 export interface LaunchOptions {
@@ -221,8 +224,7 @@ export class AutomatorDriver implements Driver {
   private refs = new Map<string, ElementLike>()
   private lastPage: PageInfo | null = null
   private consoleRecords: ConsoleRecord[] = []
-  private cdpNetwork: NetworkRecord[] = []
-  private cdp: CdpCapture | null = null
+  private cdp: AutomatorCdp | null = null
   private cdpStatus: CdpStatus | null = null
   private titleCache = new Map<string, string>()
   /** Guards the single automatic IDE restart that a command may perform. */
@@ -277,10 +279,7 @@ export class AutomatorDriver implements Driver {
     if (this.mini && this.project === projectPath) {
       const cdpWanted = options.cdp ?? this.options.cdp ?? !this.options.skipCliCheck
       const mustReopen =
-        options.port !== undefined ||
-        options.cdpPort !== undefined ||
-        options.cdpRestart === true ||
-        (cdpWanted && this.cdpStatus?.available !== true)
+        options.port !== undefined || (cdpWanted && this.cdpStatus?.available !== true)
 
       if (mustReopen) {
         await this.disconnect()
@@ -307,9 +306,6 @@ export class AutomatorDriver implements Driver {
     await this.disconnect()
 
     const cliPath = this.resolveCliPath()
-    // CDP must be up before `cli auto`: enabling it later means restarting
-    // the IDE, which would close the project we just opened.
-    await this.startCdp(cliPath, options)
     const started = this.now()
 
     // An IDE that is already running keeps its old automation server; calling
@@ -328,6 +324,13 @@ export class AutomatorDriver implements Driver {
       }
     }
 
+    const failLaunch = (error: unknown): AxiError =>
+      new AxiError(
+        'LAUNCH_FAILED',
+        `failed to launch WeChat DevTools: ${messageOf(error)}\n` +
+          'Set WX_AXI_CLI to the path of cli.bat (Windows) or cli (macOS).',
+      )
+
     if (!mini) {
       try {
         mini = await this.automator.launch({
@@ -338,11 +341,24 @@ export class AutomatorDriver implements Driver {
           timeout: 120_000,
         })
       } catch (error) {
-        throw new AxiError(
-          'LAUNCH_FAILED',
-          `failed to launch WeChat DevTools: ${messageOf(error)}\n` +
-            'Set WX_AXI_CLI to the path of cli.bat (Windows) or cli (macOS).',
-        )
+        // `cli auto` reports success but never opens the automation port while
+        // an IDE is already running, so a stale IDE has to be recycled once.
+        if (!/already (?:started|running)/i.test(messageOf(error))) {
+          throw failLaunch(error)
+        }
+        await quitDevTools(cliPath)
+        port = await freePort()
+        try {
+          mini = await this.automator.launch({
+            cliPath,
+            projectPath,
+            port,
+            trustProject: true,
+            timeout: 120_000,
+          })
+        } catch (retryError) {
+          throw failLaunch(retryError)
+        }
       }
     }
 
@@ -358,6 +374,9 @@ export class AutomatorDriver implements Driver {
 
     try {
       this.listen(mini)
+      // Network capture rides the automator CDP bridge, so it starts once the
+      // socket is live rather than before the IDE launches.
+      await this.startCapture(options)
       await this.ensureNetworkCapture().catch(() => {
         // Network capture is best effort; `network` reports the failure.
       })
@@ -366,9 +385,6 @@ export class AutomatorDriver implements Driver {
       this.lastPage = this.pageInfo(page)
       const settled = await this.waitForPageSettled()
       this.lastPage = this.pageInfo(settled)
-      // The simulator and app-service targets only appear once the project
-      // has compiled, which is after `startCdp` ran.
-      await this.cdp?.refresh()
       const snapshot = await this.captureSnapshot()
 
       return {
@@ -407,17 +423,10 @@ export class AutomatorDriver implements Driver {
       this.project = '(attached)'
       if (options.port) this.port = options.port
       this.listen(this.mini)
-      let cliPath: string | undefined
-      try {
-        cliPath = this.resolveCliPath()
-      } catch {
-        cliPath = undefined
-      }
-      await this.startCdp(cliPath, options)
+      await this.startCapture(options)
       await this.ensureNetworkCapture().catch(() => {
         // Best effort.
       })
-      await this.cdp?.refresh()
     }
 
     const page = await this.requirePage()
@@ -594,11 +603,10 @@ export class AutomatorDriver implements Driver {
     await quitDevTools(cliPath)
   }
 
-  /* ------------------------------ cdp ------------------------------- */
+  /* ------------------------- network capture ------------------------ */
 
-  private async startCdp(cliPath: string | undefined, options: OpenOptions): Promise<void> {
-    // `skipCliCheck` is the test/fake-automator switch; never launch an IDE
-    // from unit tests.
+  private async startCapture(options: OpenOptions): Promise<void> {
+    // `skipCliCheck` is the test/fake-automator switch: fakes have no CDP bridge.
     const enabled = options.cdp ?? this.options.cdp ?? !this.options.skipCliCheck
     if (!enabled) {
       await this.stopCdp()
@@ -606,42 +614,29 @@ export class AutomatorDriver implements Driver {
     }
 
     await this.stopCdp()
-    this.cdpNetwork = []
-
-    const capture = new CdpCapture({
-      port: options.cdpPort ?? this.options.cdpPort,
-      cliPath,
-      exePath: this.options.exePath,
-      restart: options.cdpRestart ?? this.options.cdpRestart ?? false,
-      sleep: this.sleep,
-      onConsole: (level, text, at) => this.pushConsole(level, text, at, 'cdp'),
-      onNetwork: (record) => {
-        this.cdpNetwork.push(record)
-        if (this.cdpNetwork.length > MAX_NETWORK) this.cdpNetwork.shift()
-      },
-    })
+    const capture = new AutomatorCdp()
     this.cdp = capture
-
     try {
-      this.cdpStatus = await capture.start()
+      await capture.start(this.requireMini())
     } catch (error) {
       this.cdpStatus = {
-        port: capture.port,
+        port: 0,
         available: false,
         targets: 0,
         attached: [],
         launched: false,
         error: messageOf(error),
       }
+      return
     }
+    this.cdpStatus = capture.status()
   }
 
   private async stopCdp(): Promise<void> {
     const capture = this.cdp
     this.cdp = null
     this.cdpStatus = null
-    this.cdpNetwork = []
-    if (capture) await capture.stop()
+    capture?.stop()
   }
 
   private cdpSnapshot(): CdpStatus | undefined {
@@ -681,6 +676,9 @@ export class AutomatorDriver implements Driver {
    * STALE_REF.
    */
   private async settleSnapshot(): Promise<Snapshot> {
+    // A capture taken mid-navigation can hit a page the IDE is already
+    // replacing, which wedges the page channel. Settle the route first.
+    await this.waitForPageSettled()
     let snapshot = await this.captureSnapshot()
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const page = await this.requirePage().catch(() => null)
@@ -778,7 +776,19 @@ export class AutomatorDriver implements Driver {
   async back(): Promise<ActionResult> {
     return this.withActionRecovery('back', async () => {
       const mini = this.requireMini()
-      await mini.navigateBack()
+      const stack = await mini.pageStack().catch(() => [])
+      if (stack.length <= 1) {
+        throw new AxiError(
+          'NO_HISTORY',
+          'the current page is the only page in the stack; there is no page to go back to',
+        )
+      }
+      try {
+        await mini.navigateBack()
+      } catch (error) {
+        if (isPageUnresponsive(error)) throw error
+        throw new AxiError('BACK_FAILED', `could not navigate back: ${messageOf(error)}`)
+      }
       await this.sleep(400)
       const snapshot = await this.settleSnapshot()
       return { action: 'back', page: snapshot.page, snapshot }
@@ -867,7 +877,7 @@ export class AutomatorDriver implements Driver {
     await this.cdp?.drain(400)
 
     const grep = query.grep?.toLowerCase()
-    return mergeNetwork(appRecords, this.cdpNetwork)
+    return mergeNetwork(appRecords, this.cdp?.network() ?? [])
       .filter(
         (record) =>
           !grep ||

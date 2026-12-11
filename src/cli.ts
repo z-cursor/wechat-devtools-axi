@@ -15,7 +15,7 @@ import type {
 } from './types.js'
 
 const DESCRIPTION = 'AXI for WeChat Mini Program DevTools'
-const VERSION = '0.0.1'
+const VERSION = '0.1.0'
 
 interface Parsed {
   command: string
@@ -73,14 +73,14 @@ const HELP: Record<string, string[]> = {
   ],
   open: [
     'Usage: wx-axi open <project> [--port 9420] [--mock] [--reuse]',
-    '       wx-axi open <project> [--cdp-port 9222] [--cdp-restart] [--no-cdp]',
+    '       wx-axi open <project> [--no-cdp]',
     'Opens a Mini Program project with WeChat DevTools, compiles it, then snapshots the first page.',
     'Set WX_AXI_CLI if cli.bat / cli is not in a standard location. --mock uses the in-memory driver.',
-    'Electron CDP capture is on by default. --cdp-restart relaunches DevTools with the debugging port;',
-    'use it when DevTools is already running without one. --no-cdp disables CDP capture.',
+    'Network bodies come from the automator CDP bridge and need no IDE restart.',
+    '--cdp-port/--cdp-restart are accepted for compatibility but have no effect; --no-cdp disables capture.',
   ],
   attach: [
-    'Usage: wx-axi attach [--port 9420] [--cdp-port 9222] [--cdp-restart] [--no-cdp]',
+    'Usage: wx-axi attach [--port 9420] [--no-cdp]',
     'Attaches to the current session without recompiling.',
   ],
   snapshot: ['Usage: wx-axi snapshot [--full]', 'Captures the current page and tags interactive nodes with @gN:rN refs.'],
@@ -152,6 +152,9 @@ function pageLine(page: PageInfo): string {
 
 function cdpLine(cdp: CdpStatus | undefined): string {
   if (!cdp) return 'cdp: off'
+  if (cdp.port === 0) {
+    return cdp.available ? 'cdp: on (automator bridge)' : 'cdp: unavailable (automator bridge)'
+  }
   if (!cdp.available) return `cdp: unavailable (:${cdp.port})`
   return `cdp: :${cdp.port} (${cdp.targets} target${cdp.targets === 1 ? '' : 's'})`
 }
@@ -161,7 +164,13 @@ function cdpNote(cdp: CdpStatus | undefined): string[] {
 }
 
 function snapshotBlock(snapshot: Snapshot, full: boolean): string[] {
-  return ['snapshot:', ...renderSnapshot(snapshot, full).split('\n')]
+  const lines = ['snapshot:', ...renderSnapshot(snapshot, full).split('\n')]
+  if (snapshot.nodes.length === 0) {
+    lines.push(
+      'note: no WXML elements on this page (canvas/webview); use `wx-axi shot <path>` or console/network for evidence',
+    )
+  }
+  return lines
 }
 
 function fail(error: unknown): void {
@@ -178,6 +187,14 @@ function fail(error: unknown): void {
   }
   if (failure.code === 'ACTION_LOST') {
     lines.push(...help(['Run `wx-axi snapshot` to refresh refs, then retry the action']))
+  }
+  if (failure.code === 'NO_HISTORY') {
+    lines.push(
+      ...help([
+        'Run `wx-axi pages` to inspect the page stack',
+        'Run `wx-axi snapshot` to work on the current page',
+      ]),
+    )
   }
   if (failure.code === 'DEVTOOLS_NOT_FOUND') {
     lines.push(
